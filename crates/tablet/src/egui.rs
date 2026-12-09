@@ -4,7 +4,10 @@
 //! - **X11 and Xwayland:** the XInput2 reader ([`crate::spawn_pen`]).
 //! - **Native Wayland** (feature `wayland` as well): the tablet v2 pointer reader ([`crate::spawn_wayland_pointer`]).
 //!   The compositor then stops moving the pointer with the pen, so its moves and presses become the window's pointer
-//!   input here, and the pen shows the cursor the UI last asked for.
+//!   input here, and the pen shows the cursor the UI last asked for. The compositor stops moving the pointer with the
+//!   pen for every surface of the reader's connection, but only the main window's surface gets those actions: over
+//!   the app's other viewports and the window's client-side decorations (the title bar the windowing library draws)
+//!   the pen gives no pointer input at all.
 //! - **macOS:** the AppKit event monitor (`crate::macos::Monitor`).
 //! - **Windows:** the pointer hooks (`crate::windows_ink::Monitor`) read each Windows Ink pen message's samples
 //!   (pressure, tilt, rotation, eraser end, every coalesced frame) and add the barrel button and the eraser end, read
@@ -46,8 +49,10 @@ pub struct Options {
     /// Read the pen through WinTab instead of Windows Ink (Windows only, feature `wintab`; without the feature the
     /// request is logged and Windows Ink reads the pen). Off by default.
     pub wintab: bool,
-    /// Called with every sample: from the X11 reader's own thread, and on the UI thread on the other platforms. It
-    /// should return quickly.
+    /// Called with every sample the pen reader reports, so it should return quickly. On X11 it runs on the reader's
+    /// own thread and on the UI thread (a lift from `raw_input_hook`), possibly at the same time; on the other
+    /// platforms, on the UI thread. It hears nothing under Windows Ink without WinTab: that reader reports no
+    /// sample (winit gives the pen's pressure as a touch force), so [`Tablet::sample`] stays `None` there as well.
     pub sink: Option<Sink>,
 }
 
@@ -93,11 +98,19 @@ impl Feed {
     fn set(&self, sample: Option<Sample>) {
         {
             let mut pen = self.pen.lock().unwrap_or_else(PoisonError::into_inner);
-            pen.now = sample;
-            if let Some(p) = sample.map(|s| s.pressure).filter(|p| p.is_finite() && *p > 0.0) {
-                pen.contact = Some(p);
-            }
+            Self::store(&mut pen, sample);
         }
+        self.hear(sample);
+    }
+
+    fn store(pen: &mut Pen, sample: Option<Sample>) {
+        pen.now = sample;
+        if let Some(p) = sample.map(|s| s.pressure).filter(|p| p.is_finite() && *p > 0.0) {
+            pen.contact = Some(p);
+        }
+    }
+
+    fn hear(&self, sample: Option<Sample>) {
         if let Some(sink) = &self.sink {
             sink(sample);
         }
@@ -118,9 +131,17 @@ impl Feed {
     /// zero-pressure sample at a lift (an AppKit mouse-up, a pressureless tool's button) would otherwise leave the
     /// last contact's pressure in place.
     fn lift(&self) {
-        let now = self.pen.lock().unwrap_or_else(PoisonError::into_inner).now;
-        if let Some(s) = now.filter(|s| s.pressure != 0.0) {
-            self.set(Some(Sample { pressure: 0.0, ..s }));
+        // One lock section for the read and the write, so a newer sample stored meanwhile is not replaced.
+        let lifted = {
+            let mut pen = self.pen.lock().unwrap_or_else(PoisonError::into_inner);
+            let lifted = pen.now.filter(|s| s.pressure != 0.0).map(|s| Sample { pressure: 0.0, ..s });
+            if lifted.is_some() {
+                Self::store(&mut pen, lifted);
+            }
+            lifted
+        };
+        if lifted.is_some() {
+            self.hear(lifted);
         }
     }
 
@@ -152,10 +173,11 @@ pub fn set_pen_force(ctx: &egui::Context, force: Option<f32>) {
 }
 
 /// The pen of an egui app's main window. Keep it until the event loop returns; dropping it stops the readers that
-/// can be stopped (the X11 reader runs until its connection closes). Start one per app: on Windows the pointer hooks
-/// are one per thread, so a second `Tablet` there reads no pen; drop the old one before starting another.
+/// can be stopped (the X11 reader thread runs until its connection closes, but stops calling the sink and waking
+/// the UI). Start one per app: on Windows the pointer hooks are one per thread, so a second `Tablet` there reads no pen; drop the old one before starting another.
 pub struct Tablet {
     feed: Arc<Feed>,
+    ctx: egui::Context,
     frame_force: bool,
     #[cfg(target_os = "macos")]
     _monitor: Option<crate::macos::Monitor>,
@@ -181,6 +203,7 @@ impl Tablet {
         let feed = Arc::new(Feed { pen: Mutex::default(), sink: options.sink.clone() });
         let mut tablet = Self {
             feed,
+            ctx: ctx.clone(),
             frame_force: options.frame_force,
             #[cfg(target_os = "macos")]
             _monitor: None,
@@ -207,13 +230,25 @@ impl Tablet {
         let display = window.display_handle().map(|d| d.as_raw());
         match display {
             Ok(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)) => {
-                let feed = self.feed.clone();
+                // The closure holds the feed weakly, so it stops hearing the pen once the `Tablet` is dropped.
+                let feed = Arc::downgrade(&self.feed);
                 let ctx = ctx.clone();
                 let started = crate::spawn_pen(
                     &format!("{}-tablet-x11", options.name),
                     move |sample| {
+                        // The reader hears every pointer on the desktop: a mouse again after a mouse changes nothing.
+                        let Some(feed) = feed.upgrade() else { return };
+                        if sample.is_none() && feed.now().is_none() {
+                            return;
+                        }
                         feed.set(sample);
-                        ctx.request_repaint();
+                        // The reader hears the pen over every window on the desktop. The main window needs a frame only
+                        // while the pointer is over it (winit wakes it for the pen's motion there; this is for a
+                        // pressure change). Whichever viewport's pass is running on the UI thread, the main window's
+                        // input is the one asked.
+                        if ctx.input_for(egui::ViewportId::ROOT, |i| i.pointer.has_pointer()) {
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
                     },
                     || log::info!("tablet: the XInput2 reader's X connection closed"),
                 );
@@ -264,7 +299,9 @@ impl Tablet {
         match installed {
             Ok(monitor) => {
                 if !monitor.tracks_leave() {
-                    log::warn!("tablet: the WH_CALLWNDPROC hook did not install, so the pen leaving the window may be missed");
+                    log::warn!(
+                        "tablet: the WH_CALLWNDPROC hook did not install, so the pen leaving the window, and WinTab's driver closing its context, may be missed"
+                    );
                 }
                 self._ink = Some(monitor);
             }
@@ -282,10 +319,14 @@ impl Tablet {
             let ctx = ctx.clone();
             let wintab_options = crate::wintab::Options::new(options.name.clone(), Box::new(move || ctx.request_repaint()));
             match crate::wintab::install(handle.hwnd.get(), wintab_options) {
-                Ok(()) => {
+                Ok(()) if crate::wintab::is_open() => {
                     log::info!("tablet: WinTab reader active (system context)");
                     self.wintab = true;
                     wintab_on.set(true);
+                }
+                Ok(()) => {
+                    log::info!("tablet: WinTab reader started; its context opens once the driver allows it");
+                    self.wintab = true;
                 }
                 Err(e) => log::warn!("tablet: WinTab: {e}"),
             }
@@ -318,6 +359,9 @@ impl Tablet {
         if self.wintab {
             let feed = self.feed.clone();
             crate::wintab::poll(raw.focused, &|sample| feed.set(sample));
+            if let Some(retry) = crate::wintab::retry_in() {
+                ctx.request_repaint_after(retry);
+            }
         }
         if self.frame_force {
             #[cfg(windows)]
@@ -341,9 +385,13 @@ impl Tablet {
     }
 }
 
-#[cfg(all(windows, feature = "wintab"))]
 impl Drop for Tablet {
     fn drop(&mut self) {
+        // The last frame's pressure must not outlive the readers that set it.
+        if self.frame_force {
+            set_pen_force(&self.ctx, None);
+        }
+        #[cfg(all(windows, feature = "wintab"))]
         if self.wintab {
             crate::wintab::uninstall();
         }
@@ -400,11 +448,11 @@ mod wayland {
             let started = crate::spawn_wayland_pointer(
                 &format!("{name}-tablet-wayland"),
                 window,
-                move || wake.request_repaint(),
+                move || wake.request_repaint_of(egui::ViewportId::ROOT),
                 move || {
                     log::info!("tablet: the Wayland tablet-v2 reader stopped");
                     on_close.store(true, std::sync::atomic::Ordering::Release);
-                    close_ctx.request_repaint();
+                    close_ctx.request_repaint_of(egui::ViewportId::ROOT);
                 },
             );
             let reader = started.map_err(|e| log::warn!("tablet: {e}")).ok()?;
@@ -430,7 +478,9 @@ mod wayland {
             let actions = self.reader.drain().into_iter().map(|(_, action)| action).collect();
             let start = raw.events.len();
             let modifiers = ctx.input(|i| i.modifiers);
-            add_actions(actions, raw, &mut self.last, ctx.pixels_per_point(), modifiers, sink);
+            // The scale egui gives this frame (as its `begin_pass` computes it), not the last pass's.
+            let ppp = ctx.zoom_factor() * raw.viewport().native_pixels_per_point.unwrap_or(1.0);
+            add_actions(actions, raw, &mut self.last, ppp, modifiers, sink);
             track_held(&mut self.held, &raw.events[start..]);
             // The reader stopped: it sends no more releases, so end what its pen left pressed, after its last actions.
             if closed {

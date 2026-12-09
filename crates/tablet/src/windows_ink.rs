@@ -403,6 +403,9 @@ mod monitor {
     /// `WH_CALLWNDPROC`: messages sent to the thread's windows. Only `WM_POINTERENTER`, `WM_POINTERLEAVE` and
     /// `WM_POINTERCAPTURECHANGED` matter here; down, update and up are posted and reach [`posted`].
     fn sent(message: u32, w_param: usize) {
+        // The WinTab reader takes the driver's context notices, which are sent, from here.
+        #[cfg(feature = "wintab")]
+        crate::wintab::on_sent(message, w_param);
         if matches!(message, WM_POINTERENTER | WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED) {
             handle(message, w_param, false);
         }
